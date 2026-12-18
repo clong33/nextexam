@@ -1,6 +1,11 @@
-__pycache__/
-build/
 dist/
-*.spec
 *.sqlite3*
-.venv/
+node_modules/
+.tools/
+server/target/
+src-tauri/target/
+src-tauri/gen/
+nextexam-files/
+src-tauri/icons/*
+!src-tauri/icons/icon.png
+!src-tauri/icons/icon.ico

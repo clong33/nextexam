@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main NextExam window",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-close", "dialog:allow-save"]
+}
