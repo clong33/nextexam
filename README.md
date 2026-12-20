@@ -1,6 +1,6 @@
 # NextExam — Tauri desktop and Rust service
 
-NextExam is a Windows desktop exam prototype. Professors publish a PDF and set an availability window and duration. Every student account can see every published exam, including exams uploaded before that account was created. Students read the PDF beside a plain-text editor during an open attempt. The app encrypts a local answer draft with Windows DPAPI on edits and at least every 10 seconds while an attempt is open, then locks editing and attempts submission when time expires. Administrators can download received `.txt` answers. Neither the desktop executable nor the service requires Python.
+NextExam is a Windows desktop exam prototype built with Tauri and Rust. Professors publish a PDF and set an availability window and duration. Every student account can see every published exam, including exams uploaded before that account was created. Students read the PDF beside a plain-text editor during an open attempt. The app encrypts a local answer draft with Windows DPAPI on edits and at least every 10 seconds while an attempt is open, then locks editing and attempts submission when time expires. Administrators can download received `.txt` answers. Neither the desktop executable nor the service requires Python.
 
 **This is not a lockdown or production-certified high-stakes exam solution.** A student can switch apps or manipulate an untrusted computer. The five-minute submission grace period helps brief network outages but cannot prove when text was written.
 
