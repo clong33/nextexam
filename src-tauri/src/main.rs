@@ -130,8 +130,8 @@ async fn api_call(
         return Err("Enter an HTTPS service address (HTTP only on localhost).".into());
     }
     const ACTIONS: &[&str] = &[
-        "login", "logout", "account", "students", "upload", "list", "start", "pdf", "submit",
-        "review", "download",
+        "login", "logout", "account", "upload", "list", "start", "pdf", "submit", "review",
+        "download",
     ];
     if !ACTIONS.contains(&action.as_str()) {
         return Err("Unknown action.".into());

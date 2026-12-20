@@ -27,7 +27,6 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt BLOB NOT NULL, digest BLOB NOT NULL, role TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, name TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pdf_exams(id INTEGER PRIMARY KEY, title TEXT NOT NULL, filename TEXT NOT NULL, duration INTEGER NOT NULL, opens REAL NOT NULL, closes REAL NOT NULL, published INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS assignments(exam INTEGER NOT NULL, student TEXT NOT NULL, PRIMARY KEY(exam,student));
 CREATE TABLE IF NOT EXISTS attempts(exam INTEGER NOT NULL, student TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL, PRIMARY KEY(exam,student));
 CREATE TABLE IF NOT EXISTS answer_files(exam INTEGER NOT NULL, student TEXT NOT NULL, digest TEXT NOT NULL, received TEXT NOT NULL, PRIMARY KEY(exam,student));
 ";
@@ -125,30 +124,15 @@ fn add_account(db: &Connection, name: &str, password: &str, role: &str) -> Resul
     Ok(())
 }
 
-fn exam(db: &Connection, id: i64, name: &str, role: &str) -> Result<(String, i64, f64, f64)> {
-    let record = db
-        .query_row(
-            "SELECT title,duration,opens,closes FROM pdf_exams WHERE id=?1 AND published=1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(db_error)?
-        .ok_or_else(Error::not_found)?;
-    if role != "admin"
-        && !db
-            .query_row(
-                "SELECT 1 FROM assignments WHERE exam=?1 AND student=?2",
-                params![id, name],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(db_error)?
-            .is_some()
-    {
-        return Err(Error::not_found());
-    }
-    Ok(record)
+fn exam(db: &Connection, id: i64) -> Result<(String, i64, f64, f64)> {
+    db.query_row(
+        "SELECT title,duration,opens,closes FROM pdf_exams WHERE id=?1 AND published=1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+    .map_err(db_error)?
+    .ok_or_else(Error::not_found)
 }
 
 fn attempt(db: &Connection, id: i64, name: &str) -> Result<Option<f64>> {
@@ -226,17 +210,6 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
             )?;
             Ok(json!({}))
         }
-        "students" if role == "admin" => {
-            let mut query = db
-                .prepare("SELECT name FROM users WHERE role='student' ORDER BY name")
-                .map_err(db_error)?;
-            let names = query
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(db_error)?;
-            Ok(json!(names))
-        }
         "upload" if role == "admin" => {
             let title = required(v, "title")?.trim();
             let duration = v["duration"]
@@ -256,29 +229,6 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
                 || opens >= closes
             {
                 return Err(Error::bad("Choose a valid availability window."));
-            }
-            let students = v["students"]
-                .as_array()
-                .filter(|s| !s.is_empty() && s.len() <= 10000)
-                .ok_or_else(|| Error::bad("Select students."))?;
-            let mut names = std::collections::HashSet::new();
-            for student in students {
-                let s = student
-                    .as_str()
-                    .ok_or_else(|| Error::bad("Invalid student."))?;
-                if !names.insert(s)
-                    || !db
-                        .query_row(
-                            "SELECT 1 FROM users WHERE name=?1 AND role='student'",
-                            [s],
-                            |_| Ok(()),
-                        )
-                        .optional()
-                        .map_err(db_error)?
-                        .is_some()
-                {
-                    return Err(Error::bad("Unknown or duplicate student."));
-                }
             }
             let encoded = required(v, "pdf")?;
             if encoded.len() > MAX_PDF * 4 / 3 + 8 {
@@ -306,13 +256,6 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
                     .map_err(file_error)?;
                 file.write_all(&pdf).map_err(file_error)?;
                 file.sync_all().map_err(file_error)?;
-                for student in names {
-                    db.execute(
-                        "INSERT INTO assignments VALUES(?1,?2)",
-                        params![id, student],
-                    )
-                    .map_err(db_error)?;
-                }
                 db.execute(
                     "UPDATE pdf_exams SET filename=?1,published=1 WHERE id=?2",
                     params![path.file_name().unwrap().to_string_lossy().as_ref(), id],
@@ -327,28 +270,17 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
             Ok(json!({"id":id}))
         }
         "list" => {
-            let sql = if role == "admin" {
-                "SELECT id,title,duration,opens,closes FROM pdf_exams WHERE published=1 ORDER BY id DESC"
-            } else {
-                "SELECT e.id,e.title,e.duration,e.opens,e.closes FROM pdf_exams e JOIN assignments a ON a.exam=e.id WHERE a.student=?1 AND e.published=1 ORDER BY e.id DESC"
-            };
-            let mut query = db.prepare(sql).map_err(db_error)?;
+            let mut query = db
+                .prepare("SELECT id,title,duration,opens,closes FROM pdf_exams WHERE published=1 ORDER BY id DESC")
+                .map_err(db_error)?;
             let read = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, String, i64, f64, f64)> {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             };
-            let rows = if role == "admin" {
-                query
-                    .query_map([], read)
-                    .map_err(db_error)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(db_error)?
-            } else {
-                query
-                    .query_map([&name], read)
-                    .map_err(db_error)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(db_error)?
-            };
+            let rows = query
+                .query_map([], read)
+                .map_err(db_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?;
             let mut items = Vec::new();
             for (id, title, duration, opens, closes) in rows {
                 let deadline = if role == "admin" {
@@ -370,7 +302,7 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
         }
         "start" if role == "student" => {
             let id = id(v)?;
-            let (title, duration, opens, closes) = exam(&db, id, &name, &role)?;
+            let (title, duration, opens, closes) = exam(&db, id)?;
             let deadline = if let Some(deadline) = attempt(&db, id, &name)? {
                 deadline
             } else {
@@ -393,7 +325,7 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
         }
         "pdf" => {
             let id = id(v)?;
-            exam(&db, id, &name, &role)?;
+            exam(&db, id)?;
             if role != "admin"
                 && (attempt(&db, id, &name)?.is_none_or(|d| d <= now())
                     || receipt(&db, id, &name)?.is_some())
@@ -405,7 +337,7 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
         }
         "submit" if role == "student" => {
             let id = id(v)?;
-            exam(&db, id, &name, &role)?;
+            exam(&db, id)?;
             let deadline = attempt(&db, id, &name)?
                 .ok_or_else(|| Error::forbidden("Start the exam first."))?;
             let answers = v["answers"]
@@ -452,7 +384,7 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
         }
         "review" if role == "admin" => {
             let id = id(v)?;
-            exam(&db, id, &name, &role)?;
+            exam(&db, id)?;
             let mut query = db
                 .prepare(
                     "SELECT student,received FROM answer_files WHERE exam=?1 ORDER BY received",
@@ -469,7 +401,7 @@ fn dispatch(app: &App, action: &str, v: &Value, token: &str) -> Result<Value> {
         }
         "download" if role == "admin" => {
             let id = id(v)?;
-            exam(&db, id, &name, &role)?;
+            exam(&db, id)?;
             let student = required(v, "student")?.to_lowercase();
             let (_, received) = receipt(&db, id, &student)?.ok_or_else(Error::not_found)?;
             let answers =
@@ -547,7 +479,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn assignment_deadline_and_idempotent_submission() {
+    fn published_exams_are_global_and_submissions_remain_private() {
         let folder = tempfile::tempdir().unwrap();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
@@ -576,6 +508,13 @@ mod tests {
             "student",
         )
         .unwrap();
+        add_account(
+            &app.db.lock().unwrap(),
+            "professor",
+            "test-password-123",
+            "admin",
+        )
+        .unwrap();
         let login = |name: &str| {
             dispatch(
                 &app,
@@ -589,6 +528,7 @@ mod tests {
                 .to_owned()
         };
         let teacher = login("teacher");
+        let professor = login("professor");
         let amy = login("amy");
         let bob = login("bob");
         let mut pdf = lopdf::Document::with_version("1.5");
@@ -609,30 +549,46 @@ mod tests {
         let mut content = Vec::new();
         pdf.save_to(&mut content).unwrap();
         let spec = json!({"title":"Contracts","duration":60,"opens":now()-1.0,
-                          "closes":now()+120.0,"students":["amy"],"pdf":STANDARD.encode(&content)});
+                          "closes":now()+120.0,"pdf":STANDARD.encode(&content)});
         let exam_id = dispatch(&app, "upload", &spec, &teacher).unwrap()["id"]
             .as_i64()
             .unwrap();
+        let second_exam = dispatch(&app, "upload", &spec, &professor).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        {
+            // Old databases can still contain assignment rows; they no longer restrict access.
+            let db = app.db.lock().unwrap();
+            db.execute_batch("CREATE TABLE assignments(exam INTEGER, student TEXT);")
+                .unwrap();
+            db.execute("INSERT INTO assignments VALUES(?1,'amy')", [exam_id])
+                .unwrap();
+        }
         assert_eq!(fs::read(pdf_path(folder.path(), exam_id)).unwrap(), content);
         assert!(dispatch(
             &app,
             "upload",
             &json!({"title":"Bad","duration":60,"opens":now()-1.0,
-            "closes":now()+120.0,"students":["amy"],"pdf":STANDARD.encode(b"not pdf")}),
+            "closes":now()+120.0,"pdf":STANDARD.encode(b"not pdf")}),
             &teacher
         )
         .is_err());
         let data = json!({"id":exam_id});
+        let available = dispatch(&app, "list", &json!({}), &bob).unwrap();
+        assert_eq!(available.as_array().unwrap().len(), 2);
+        assert_eq!(available[0]["id"], second_exam);
         assert_eq!(
-            dispatch(&app, "list", &json!({}), &bob)
+            dispatch(&app, "list", &json!({}), &amy)
                 .unwrap()
                 .as_array()
                 .unwrap()
                 .len(),
-            0
+            2
         );
-        assert!(dispatch(&app, "start", &data, &bob).is_err());
         assert!(dispatch(&app, "pdf", &data, &amy).is_err());
+        assert!(dispatch(&app, "pdf", &data, &bob).is_err());
+        dispatch(&app, "start", &data, &bob).unwrap();
+        assert!(dispatch(&app, "pdf", &data, &bob).is_ok());
         assert!(dispatch(
             &app,
             "account",
@@ -640,6 +596,24 @@ mod tests {
             &amy
         )
         .is_err());
+        dispatch(
+            &app,
+            "account",
+            &json!({"name":"eve","password":"test-password-123"}),
+            &teacher,
+        )
+        .unwrap();
+        let eve = login("eve");
+        assert_eq!(
+            dispatch(&app, "list", &json!({}), &eve)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        dispatch(&app, "start", &json!({"id":second_exam}), &eve).unwrap();
+        assert!(dispatch(&app, "pdf", &json!({"id":second_exam}), &eve).is_ok());
         let first = dispatch(&app, "start", &data, &amy).unwrap();
         assert_eq!(
             first["deadline"],
@@ -675,11 +649,9 @@ mod tests {
         );
         {
             let db = app.db.lock().unwrap();
-            db.execute("INSERT INTO assignments VALUES(?1,'bob')", [exam_id])
-                .unwrap();
             db.execute(
-                "INSERT INTO attempts VALUES(?1,'bob',?2,?3)",
-                params![exam_id, now() - 1000.0, now() - GRACE - 1.0],
+                "UPDATE attempts SET deadline=?1 WHERE exam=?2 AND student='bob'",
+                params![now() - GRACE - 1.0, exam_id],
             )
             .unwrap();
         }

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { save } from '@tauri-apps/plugin-dialog';
-import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy } from 'pdfjs-dist';
+import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import './style.css';
 
@@ -17,6 +17,7 @@ type Active = {
   exam: Exam; deadline: number; cutoff: number; identity: string; answers: string;
   locked: boolean; busy: boolean; doc: PDFDocumentProxy | null; page: number;
   saveChain: Promise<void>; timer: number | null; autosave: number | null; debounce: number | null;
+  cleanup?: () => void;
 };
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -25,6 +26,7 @@ let user: User | null = null;
 let active: Active | null = null;
 let notification = '';
 let closing = false;
+let sidebarCollapsed = localStorage.getItem('sidebar-collapsed') === 'true';
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
   const element = document.createElement(tag);
@@ -53,8 +55,24 @@ async function api<T>(action: string, data: Record<string, unknown> = {}): Promi
 function layout(section: string) {
   app.replaceChildren();
   const shell = node('div', 'shell');
+  shell.classList.toggle('sidebar-collapsed', sidebarCollapsed);
   const sidebar = node('aside', 'sidebar');
-  sidebar.append(node('div', 'brand', 'NEXT / EXAM'), node('div', 'side-caption', 'A QUIET PLACE TO THINK'));
+  const sideTop = node('div', 'side-top');
+  sideTop.append(node('div', 'brand', 'NEXT / EXAM'));
+  const toggle = button(sidebarCollapsed ? '>' : '<', () => {
+    sidebarCollapsed = !sidebarCollapsed;
+    localStorage.setItem('sidebar-collapsed', String(sidebarCollapsed));
+    shell.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+    toggle.textContent = sidebarCollapsed ? '>' : '<';
+    toggle.setAttribute('aria-label', sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation');
+    toggle.title = toggle.getAttribute('aria-label')!;
+    toggle.setAttribute('aria-expanded', String(!sidebarCollapsed));
+  }, 'sidebar-toggle');
+  toggle.setAttribute('aria-label', sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation');
+  toggle.setAttribute('aria-expanded', String(!sidebarCollapsed));
+  toggle.title = toggle.getAttribute('aria-label')!;
+  sideTop.append(toggle);
+  sidebar.append(sideTop, node('div', 'side-caption', 'A QUIET PLACE TO THINK'));
   if (user) {
     sidebar.append(button('Exam library', home, 'nav'), button('Sign out', signOut, 'nav'));
   }
@@ -91,7 +109,7 @@ function clock(seconds: number) {
 function login() {
   user = null;
   const root = layout('Access');
-  title(root, '01 / ACCESS', 'Enter your workspace.', 'Sign in to see the exams assigned to you.');
+  title(root, '01 / ACCESS', 'Enter your workspace.', 'Sign in to see the published exams.');
   const form = node('form', 'form-card narrow');
   const address = field('SERVICE ADDRESS', 'url', url);
   const name = field('USERNAME');
@@ -117,6 +135,7 @@ async function leave() {
   await persist(session);
   if (session.timer !== null) clearInterval(session.timer);
   if (session.autosave !== null) clearInterval(session.autosave);
+  session.cleanup?.();
   await session.doc?.destroy();
   active = null;
 }
@@ -131,7 +150,7 @@ async function home() {
   await leave();
   const root = layout('Library');
   title(root, '02 / LIBRARY', user?.role === 'admin' ? 'Exam administration.' : 'Your exam desk.',
-    user?.role === 'admin' ? 'Publish a question paper and collect responses.' : 'Only exams assigned to you appear here.');
+    user?.role === 'admin' ? 'Publish a question paper and collect responses.' : 'All published exams appear here.');
   if (user?.role === 'admin') {
     const actions = node('div', 'actions');
     actions.append(button('Upload PDF exam', upload, 'primary'), button('Add student', addStudent));
@@ -157,7 +176,7 @@ async function home() {
 
 function addStudent() {
   const root = layout('Students');
-  title(root, '03 / ENROLLMENT', 'Add a student.', 'Create an account before assigning an exam.');
+  title(root, '03 / ENROLLMENT', 'Add a student.', 'Create an account so the student can access published exams.');
   const form = node('form', 'form-card narrow');
   const name = field('USERNAME');
   const password = field('PASSWORD (12+ CHARACTERS)', 'password');
@@ -178,9 +197,8 @@ function encodeFile(file: File): Promise<string> {
   });
 }
 async function upload() {
-  const students = await api<string[]>('students');
   const root = layout('Publish');
-  title(root, '03 / PUBLISH', 'Set the paper.', 'Upload a PDF, choose the cohort, and set the clock.');
+  title(root, '03 / PUBLISH', 'Set the paper.', 'Upload a PDF for all students and set the clock.');
   const form = node('form', 'form-card');
   const examTitle = field('EXAM TITLE');
   const pdf = field('QUESTION PAPER (PDF)', 'file');
@@ -188,17 +206,7 @@ async function upload() {
   const duration = field('DURATION / MINUTES', 'number', '60');
   const opens = field('OPENS / LOCAL TIME', 'datetime-local');
   const closes = field('CLOSES / LOCAL TIME', 'datetime-local');
-  const label = node('div', 'field-label', 'ASSIGNED STUDENTS');
-  const cohort = node('div', 'cohort');
-  const checks = students.map(student => {
-    const row = node('label', 'student-option');
-    const check = node('input');
-    check.type = 'checkbox';
-    row.append(check, node('span', '', student));
-    cohort.append(row);
-    return { student, check };
-  });
-  form.append(examTitle.wrapper, pdf.wrapper, duration.wrapper, opens.wrapper, closes.wrapper, label, cohort);
+  form.append(examTitle.wrapper, pdf.wrapper, duration.wrapper, opens.wrapper, closes.wrapper);
   form.append(button('Publish exam →', async () => {
     const file = pdf.input.files?.[0];
     if (!file || file.size > 16 * 1024 * 1024) throw new Error('Choose a PDF no larger than 16 MiB.');
@@ -206,8 +214,7 @@ async function upload() {
       title: examTitle.input.value, pdf: await encodeFile(file),
       duration: Number(duration.input.value),
       opens: new Date(opens.input.value).getTime() / 1000,
-      closes: new Date(closes.input.value).getTime() / 1000,
-      students: checks.filter(row => row.check.checked).map(row => row.student)
+      closes: new Date(closes.input.value).getTime() / 1000
     });
     await home();
   }, 'primary'));
@@ -269,6 +276,7 @@ async function submit(session: Active, expired = false) {
   if (session.timer !== null) clearInterval(session.timer);
   if (session.autosave !== null) clearInterval(session.autosave);
   await session.saveChain.catch(() => {});
+  session.cleanup?.();
   await session.doc?.destroy();
   active = null;
   try { await invoke('remove_draft', { identity: session.identity }); }
@@ -315,16 +323,30 @@ async function start(exam: Exam) {
   const workspace = node('div', 'workspace');
   const paper = node('section', 'panel paper');
   const toolbar = node('div', 'panel-toolbar');
-  toolbar.append(node('span', '', 'QUESTION PAPER'));
+  toolbar.append(node('span', 'panel-name', 'QUESTION PAPER'));
   const paging = node('div', 'paging');
   const pageText = node('span');
   paging.append(button('←', () => showPage(current.page - 1)), pageText,
     button('→', () => showPage(current.page + 1)));
-  toolbar.append(paging);
+  const zoomControls = node('div', 'zoom-controls');
+  const zoomLabel = node('span', 'zoom-label', 'Fit');
+  zoomControls.append(
+    button('−', () => changeZoom(-1), 'compact'),
+    zoomLabel,
+    button('+', () => changeZoom(1), 'compact'),
+    button('Fit', () => { zoom = null; return showPage(current.page); }, 'compact')
+  );
+  toolbar.append(paging, zoomControls);
   const canvasWrap = node('div', 'pdf-scroll');
   const canvas = node('canvas', 'pdf-canvas');
   canvasWrap.append(canvas);
   paper.append(toolbar, canvasWrap);
+  const divider = node('div', 'pane-divider');
+  divider.setAttribute('role', 'separator');
+  divider.setAttribute('aria-orientation', 'vertical');
+  divider.setAttribute('aria-label', 'Resize question paper and answer editor');
+  divider.title = 'Drag or use arrow keys to resize panes. Double-click to reset.';
+  divider.tabIndex = 0;
   const writing = node('section', 'panel writing');
   const editor = node('textarea', 'editor');
   editor.value = current.answers;
@@ -334,26 +356,117 @@ async function start(exam: Exam) {
   const controls = node('div', 'editor-controls');
   controls.append(button('Save & return', home), button('Submit final answer →', () => submit(current), 'primary'));
   writing.append(controls);
-  workspace.append(paper, writing);
+  workspace.append(paper, divider, writing);
   root.append(workspace);
 
+  let splitPercent = 50;
+  let dragging = false;
+  function setSplit(percent: number) {
+    const available = workspace.clientWidth - divider.offsetWidth;
+    if (available <= 0) return;
+    const minimum = Math.min(45, 190 / available * 100);
+    splitPercent = Math.max(minimum, Math.min(100 - minimum, percent));
+    workspace.style.setProperty('--paper-width', `${available * splitPercent / 100}px`);
+    divider.setAttribute('aria-valuemin', String(Math.round(minimum)));
+    divider.setAttribute('aria-valuemax', String(Math.round(100 - minimum)));
+    divider.setAttribute('aria-valuenow', String(Math.round(splitPercent)));
+    divider.setAttribute('aria-valuetext', `Question paper ${Math.round(splitPercent)}%, answers ${Math.round(100 - splitPercent)}%`);
+  }
+  setSplit(50);
+  divider.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    dragging = true;
+    divider.focus();
+    divider.setPointerCapture(event.pointerId);
+    divider.classList.add('dragging');
+    event.preventDefault();
+  });
+  divider.addEventListener('pointermove', event => {
+    if (!dragging) return;
+    const rect = workspace.getBoundingClientRect();
+    setSplit((event.clientX - rect.left) / (rect.width - divider.offsetWidth) * 100);
+  });
+  function stopDragging(event: PointerEvent) {
+    dragging = false;
+    divider.classList.remove('dragging');
+    if (divider.hasPointerCapture(event.pointerId)) divider.releasePointerCapture(event.pointerId);
+  }
+  divider.addEventListener('pointerup', stopDragging);
+  divider.addEventListener('pointercancel', stopDragging);
+  divider.addEventListener('dblclick', () => setSplit(50));
+  divider.addEventListener('keydown', event => {
+    const next = event.key === 'ArrowLeft' ? splitPercent - 5 :
+      event.key === 'ArrowRight' ? splitPercent + 5 :
+      event.key === 'Home' ? 0 : event.key === 'End' ? 100 : null;
+    if (next === null) return;
+    event.preventDefault();
+    setSplit(next);
+  });
+
+  const zoomLevels = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+  let zoom: number | null = null;
+  let pageWidth = 612;
+  let renderTask: RenderTask | null = null;
+  let renderId = 0;
+  let resizeTimer: number | null = null;
+  function fitScale() {
+    return Math.min(3, Math.max(0.2, (canvasWrap.clientWidth - 32) / pageWidth));
+  }
+  async function changeZoom(direction: -1 | 1) {
+    const scale = zoom ?? fitScale();
+    zoom = direction > 0
+      ? zoomLevels.find(level => level > scale + 0.01) ?? zoomLevels[zoomLevels.length - 1]
+      : [...zoomLevels].reverse().find(level => level < scale - 0.01) ?? zoomLevels[0];
+    await showPage(current.page);
+  }
   async function showPage(page: number) {
     if (active !== current || !current.doc || page < 1 || page > current.doc.numPages) return;
+    const generation = ++renderId;
+    const previous = renderTask;
+    if (previous) {
+      previous.cancel();
+      try { await previous.promise; } catch { /* A superseded render was cancelled. */ }
+    }
+    if (generation !== renderId || active !== current || current.locked || !current.doc) return;
     current.page = page;
     pageText.textContent = `${page} / ${current.doc.numPages}`;
     const pdfPage = await current.doc.getPage(page);
-    if (active !== current || current.locked) return;
-    const baseWidth = pdfPage.getViewport({ scale: 1 }).width;
-    const viewport = pdfPage.getViewport({ scale: Math.min(1.5, Math.max(0.25, (canvasWrap.clientWidth - 32) / baseWidth)) });
+    if (generation !== renderId || active !== current || current.locked) return;
+    pageWidth = pdfPage.getViewport({ scale: 1 }).width;
+    const scale = zoom ?? fitScale();
+    const viewport = pdfPage.getViewport({ scale });
+    zoomLabel.textContent = zoom === null ? `Fit ${Math.round(scale * 100)}%` : `${Math.round(scale * 100)}%`;
     const ratio = window.devicePixelRatio || 1;
     canvas.width = Math.ceil(viewport.width * ratio);
     canvas.height = Math.ceil(viewport.height * ratio);
     canvas.style.width = `${viewport.width}px`;
     canvas.style.height = `${viewport.height}px`;
     const context = canvas.getContext('2d')!;
-    await pdfPage.render({ canvasContext: context, viewport,
-      transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0] }).promise;
+    const task = pdfPage.render({ canvasContext: context, viewport,
+      transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0] });
+    renderTask = task;
+    try { await task.promise; }
+    catch (error) {
+      if (generation === renderId && active === current && !current.locked) throw error;
+    } finally {
+      if (renderTask === task) renderTask = null;
+    }
   }
+  const workspaceObserver = new ResizeObserver(() => setSplit(splitPercent));
+  workspaceObserver.observe(workspace);
+  const paperObserver = new ResizeObserver(() => {
+    if (zoom !== null || current.locked || active !== current || !current.doc) return;
+    if (resizeTimer !== null) clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => void run(() => showPage(current.page)), 120);
+  });
+  paperObserver.observe(canvasWrap);
+  current.cleanup = () => {
+    workspaceObserver.disconnect();
+    paperObserver.disconnect();
+    if (resizeTimer !== null) clearTimeout(resizeTimer);
+    renderId++;
+    renderTask?.cancel();
+  };
   if (doc) await showPage(1);
   else paper.replaceChildren(node('p', 'empty', 'Reading period ended. Your draft remains available for submission.'));
   editor.addEventListener('input', () => {
@@ -370,6 +483,7 @@ async function start(exam: Exam) {
     if (seconds <= 0 && !current.locked) {
       current.locked = true;
       editor.disabled = true;
+      current.cleanup?.();
       void current.doc?.destroy();
       current.doc = null;
       paper.replaceChildren(node('p', 'empty', 'Time is up. The question paper is closed.'));
