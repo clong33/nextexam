@@ -6,7 +6,7 @@ NextExam is a Windows desktop exam prototype. Professors publish a PDF and set a
 
 ## Development on Windows
 
-Install Node.js (20+), Rust with the MSVC toolchain, Visual Studio C++ Build Tools (including the Windows SDK), and WebView2. The installed `link.exe` must be the Microsoft linker, not Git for Windows' `link.exe`. Then from the repository root:
+Install Node.js 24 (the version in `.nvmrc`; with nvm-windows, run `nvm install 24` then `nvm use 24`), Rust with the MSVC toolchain, Visual Studio C++ Build Tools (including the Windows SDK), and WebView2. `node --version` should report `v24.x` before running `npm install`; npm rejects other Node major versions for this project. The installed `link.exe` must be the Microsoft linker, not Git for Windows' `link.exe`. Then from the repository root:
 
 ```powershell
 npm install
